@@ -4,7 +4,8 @@ import os
 from datetime import datetime
 import uuid
 from PIL import Image
-import io
+import sqlite3
+from pathlib import Path
 
 # Page config
 st.set_page_config(
@@ -14,7 +15,7 @@ st.set_page_config(
     menu_items={
         'Get Help': 'https://streamlit.io',
         'Report a bug': "https://github.com",
-        'About': "Lab Inventory Management System v2.0"
+        'About': "Lab Inventory Management System v2.1"
     }
 )
 
@@ -83,36 +84,126 @@ st.markdown("""
     </style>
 """, unsafe_allow_html=True)
 
-# File paths
-DATA_FILE = "lab_inventory.csv"
+# Database paths
+DB_FILE = "lab_inventory.db"
 IMAGES_DIR = "item_images"
 
 # Create images directory if it doesn't exist
 if not os.path.exists(IMAGES_DIR):
     os.makedirs(IMAGES_DIR)
 
-# Initialize session state
-if 'data' not in st.session_state:
-    if os.path.exists(DATA_FILE):
-        st.session_state.data = pd.read_csv(DATA_FILE)
+# Initialize SQLite Database
+def init_database():
+    """Initialize SQLite database with tables"""
+    conn = sqlite3.connect(DB_FILE)
+    c = conn.cursor()
+    
+    c.execute('''
+        CREATE TABLE IF NOT EXISTS items (
+            id TEXT PRIMARY KEY,
+            item_name TEXT NOT NULL,
+            category TEXT NOT NULL,
+            quantity INTEGER NOT NULL,
+            location TEXT NOT NULL,
+            drawer TEXT NOT NULL,
+            date_added TEXT NOT NULL,
+            notes TEXT,
+            image_path TEXT,
+            created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+        )
+    ''')
+    
+    conn.commit()
+    conn.close()
+
+# Initialize database on app start
+init_database()
+
+def load_data_from_db():
+    """Load all items from SQLite database"""
+    conn = sqlite3.connect(DB_FILE)
+    conn.row_factory = sqlite3.Row
+    c = conn.cursor()
+    
+    c.execute('SELECT * FROM items ORDER BY created_at DESC')
+    rows = c.fetchall()
+    conn.close()
+    
+    data = []
+    for row in rows:
+        data.append({
+            'ID': row['id'],
+            'Item Name': row['item_name'],
+            'Category': row['category'],
+            'Quantity': row['quantity'],
+            'Location': row['location'],
+            'Drawer/Shelf': row['drawer'],
+            'Date Added': row['date_added'],
+            'Notes': row['notes'],
+            'Image Path': row['image_path']
+        })
+    
+    return pd.DataFrame(data)
+
+def save_item_to_db(item_id, name, category, quantity, location, drawer, notes, image_path=''):
+    """Save item to SQLite database"""
+    conn = sqlite3.connect(DB_FILE)
+    c = conn.cursor()
+    
+    c.execute('''
+        INSERT INTO items (id, item_name, category, quantity, location, drawer, date_added, notes, image_path)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+    ''', (item_id, name, category, quantity, location, drawer, 
+          datetime.now().strftime('%Y-%m-%d %H:%M'), notes, image_path))
+    
+    conn.commit()
+    conn.close()
+
+def update_item_in_db(item_id, name, category, quantity, location, drawer, notes, image_path=None):
+    """Update item in SQLite database"""
+    conn = sqlite3.connect(DB_FILE)
+    c = conn.cursor()
+    
+    if image_path:
+        c.execute('''
+            UPDATE items 
+            SET item_name=?, category=?, quantity=?, location=?, drawer=?, notes=?, image_path=?
+            WHERE id=?
+        ''', (name, category, quantity, location, drawer, notes, image_path, item_id))
     else:
-        st.session_state.data = pd.DataFrame(columns=[
-            'ID', 'Item Name', 'Category', 'Quantity', 'Location', 
-            'Drawer/Shelf', 'Date Added', 'Notes', 'Image Path'
-        ])
+        c.execute('''
+            UPDATE items 
+            SET item_name=?, category=?, quantity=?, location=?, drawer=?, notes=?
+            WHERE id=?
+        ''', (name, category, quantity, location, drawer, notes, item_id))
+    
+    conn.commit()
+    conn.close()
 
-if 'show_success' not in st.session_state:
-    st.session_state.show_success = False
-
-def save_data():
-    st.session_state.data.to_csv(DATA_FILE, index=False)
+def delete_item_from_db(item_id):
+    """Delete item from SQLite database"""
+    conn = sqlite3.connect(DB_FILE)
+    c = conn.cursor()
+    
+    # Get image path before deleting
+    c.execute('SELECT image_path FROM items WHERE id=?', (item_id,))
+    row = c.fetchone()
+    
+    if row and row[0] and os.path.exists(row[0]):
+        os.remove(row[0])
+    
+    c.execute('DELETE FROM items WHERE id=?', (item_id,))
+    conn.commit()
+    conn.close()
 
 def generate_item_id():
+    """Generate unique item ID"""
     return f"LAB-{uuid.uuid4().hex[:8].upper()}"
 
 def add_item(name, category, quantity, location, drawer, notes, image=None):
+    """Add new item with optional image"""
     item_id = generate_item_id()
-    image_path = None
+    image_path = ''
     
     # Save image if provided
     if image is not None:
@@ -121,66 +212,27 @@ def add_item(name, category, quantity, location, drawer, notes, image=None):
         with open(image_path, "wb") as f:
             f.write(image.getbuffer())
     
-    new_item = {
-        'ID': item_id,
-        'Item Name': name,
-        'Category': category,
-        'Quantity': quantity,
-        'Location': location,
-        'Drawer/Shelf': drawer,
-        'Date Added': datetime.now().strftime('%Y-%m-%d %H:%M'),
-        'Notes': notes,
-        'Image Path': image_path if image_path else ''
-    }
-    st.session_state.data = pd.concat([st.session_state.data, pd.DataFrame([new_item])], ignore_index=True)
-    save_data()
-    st.session_state.show_success = True
+    # Save to database
+    save_item_to_db(item_id, name, category, quantity, location, drawer, notes, image_path)
+    return item_id
 
-def delete_item(index):
-    # Delete associated image if exists
-    image_path = st.session_state.data.iloc[index]['Image Path']
-    if image_path and os.path.exists(image_path):
-        os.remove(image_path)
-    
-    st.session_state.data = st.session_state.data.drop(index).reset_index(drop=True)
-    save_data()
-
-def update_item(index, name, category, quantity, location, drawer, notes, image=None):
-    # Update image if new one provided
-    if image is not None:
-        old_image_path = st.session_state.data.iloc[index]['Image Path']
-        if old_image_path and os.path.exists(old_image_path):
-            os.remove(old_image_path)
-        
-        item_id = st.session_state.data.iloc[index]['ID']
-        image_filename = f"{item_id}_{name.replace(' ', '_')}.png"
-        image_path = os.path.join(IMAGES_DIR, image_filename)
-        with open(image_path, "wb") as f:
-            f.write(image.getbuffer())
-        st.session_state.data.at[index, 'Image Path'] = image_path
-    
-    st.session_state.data.at[index, 'Item Name'] = name
-    st.session_state.data.at[index, 'Category'] = category
-    st.session_state.data.at[index, 'Quantity'] = quantity
-    st.session_state.data.at[index, 'Location'] = location
-    st.session_state.data.at[index, 'Drawer/Shelf'] = drawer
-    st.session_state.data.at[index, 'Notes'] = notes
-    save_data()
-
-def get_suggestions(query):
+def get_suggestions(query, df):
     """Get item name suggestions based on query"""
     if len(query) < 1:
         return []
-    suggestions = st.session_state.data[
-        st.session_state.data['Item Name'].str.contains(query, case=False, na=False)
+    suggestions = df[
+        df['Item Name'].str.contains(query, case=False, na=False)
     ]['Item Name'].unique().tolist()
-    return suggestions[:5]  # Return top 5 suggestions
+    return suggestions[:5]
+
+# Load data from database
+data = load_data_from_db()
 
 # Header
 st.markdown("""
     <h1>🧪 LAB INVENTORY PRO</h1>
     <p style='text-align: center; color: white; font-size: 18px;'>
-    Advanced Laboratory Data Management System
+    Advanced Laboratory Data Management System (v2.1 - Permanent Storage)
     </p>
 """, unsafe_allow_html=True)
 
@@ -202,28 +254,32 @@ with st.sidebar:
     
     st.markdown("---")
     st.markdown("### 📈 Quick Stats")
-    total_items = len(st.session_state.data)
+    total_items = len(data)
     st.metric("Total Items", total_items)
     
-    if len(st.session_state.data) > 0:
-        st.metric("Total Quantity", int(st.session_state.data['Quantity'].sum()))
+    if len(data) > 0:
+        st.metric("Total Quantity", int(data['Quantity'].sum()))
+    
+    st.markdown("---")
+    st.markdown("### 💾 Storage Info")
+    st.info("✅ **Permanent Storage**\nAll data saved in secure database.\nNo data loss on app restart!")
 
 # Dashboard
 if page == "📊 Dashboard":
     st.markdown("<h2>📊 Dashboard</h2>", unsafe_allow_html=True)
     
-    if len(st.session_state.data) > 0:
+    if len(data) > 0:
         col1, col2, col3, col4 = st.columns(4)
         
         with col1:
             st.metric(
                 "🧬 Total Items",
-                len(st.session_state.data),
+                len(data),
                 delta="items"
             )
         
         with col2:
-            categories = st.session_state.data['Category'].nunique()
+            categories = data['Category'].nunique()
             st.metric(
                 "📂 Categories",
                 categories,
@@ -231,7 +287,7 @@ if page == "📊 Dashboard":
             )
         
         with col3:
-            locations = st.session_state.data['Location'].nunique()
+            locations = data['Location'].nunique()
             st.metric(
                 "📍 Locations",
                 locations,
@@ -239,7 +295,7 @@ if page == "📊 Dashboard":
             )
         
         with col4:
-            total_qty = st.session_state.data['Quantity'].sum()
+            total_qty = data['Quantity'].sum()
             st.metric(
                 "📦 Total Quantity",
                 int(total_qty),
@@ -252,17 +308,17 @@ if page == "📊 Dashboard":
         
         with col1:
             st.subheader("📊 Items by Category")
-            category_counts = st.session_state.data['Category'].value_counts()
+            category_counts = data['Category'].value_counts()
             st.bar_chart(category_counts)
         
         with col2:
             st.subheader("📍 Items by Location")
-            location_counts = st.session_state.data['Location'].value_counts()
+            location_counts = data['Location'].value_counts()
             st.bar_chart(location_counts)
         
         st.markdown("---")
         st.subheader("🆕 Recently Added Items")
-        recent_items = st.session_state.data.tail(5)[['ID', 'Item Name', 'Category', 'Quantity', 'Date Added']]
+        recent_items = data.head(5)[['ID', 'Item Name', 'Category', 'Quantity', 'Date Added']]
         st.dataframe(recent_items, use_container_width=True)
     else:
         st.info("🚀 No items added yet. Go to 'Add Item' to start your inventory!")
@@ -310,14 +366,16 @@ elif page == "➕ Add Item":
         
         if submitted:
             if name and category and location and drawer:
-                add_item(name, category, quantity, location, drawer, notes, uploaded_image)
+                item_id = add_item(name, category, quantity, location, drawer, notes, uploaded_image)
                 st.balloons()
-                st.markdown("""
+                st.markdown(f"""
                     <div style='background-color: #d4edda; border-left: 5px solid #28a745; padding: 15px; border-radius: 5px; margin: 10px 0;'>
                     <h3 style='color: #155724; margin-top: 0;'>✅ Success!</h3>
-                    <p style='color: #155724; margin-bottom: 0;'>Item '<b>{}</b>' has been added to your inventory!</p>
+                    <p style='color: #155724; margin-bottom: 0;'>Item '<b>{name}</b>' (ID: <b>{item_id}</b>) has been added to your inventory!</p>
+                    <p style='color: #155724; margin-bottom: 0;'>✅ Data saved permanently to database</p>
                     </div>
-                """.format(name), unsafe_allow_html=True)
+                """, unsafe_allow_html=True)
+                st.rerun()
             else:
                 st.error("❌ Please fill in all required fields (marked with *)")
 
@@ -332,21 +390,23 @@ elif page == "🔍 Search":
     
     # Auto-suggestions
     if search_query:
-        suggestions = get_suggestions(search_query)
+        suggestions = get_suggestions(search_query, data)
         if suggestions:
             st.write("💡 **Suggestions:**")
-            for sugg in suggestions:
-                if st.button(sugg, key=f"sugg_{sugg}"):
-                    search_query = sugg
+            cols = st.columns(len(suggestions))
+            for idx, sugg in enumerate(suggestions):
+                with cols[idx]:
+                    if st.button(sugg, key=f"sugg_{sugg}", use_container_width=True):
+                        search_query = sugg
         
         # Search results
         mask = (
-            st.session_state.data['Item Name'].str.contains(search_query, case=False, na=False) |
-            st.session_state.data['Location'].str.contains(search_query, case=False, na=False) |
-            st.session_state.data['ID'].str.contains(search_query, case=False, na=False) |
-            st.session_state.data['Drawer/Shelf'].str.contains(search_query, case=False, na=False)
+            data['Item Name'].str.contains(search_query, case=False, na=False) |
+            data['Location'].str.contains(search_query, case=False, na=False) |
+            data['ID'].str.contains(search_query, case=False, na=False) |
+            data['Drawer/Shelf'].str.contains(search_query, case=False, na=False)
         )
-        results = st.session_state.data[mask]
+        results = data[mask]
         
         if len(results) > 0:
             st.success(f"✅ Found {len(results)} matching item(s)")
@@ -380,20 +440,20 @@ elif page == "🔍 Search":
 elif page == "📋 View All":
     st.markdown("<h2>📋 View & Manage Inventory</h2>", unsafe_allow_html=True)
     
-    if len(st.session_state.data) > 0:
+    if len(data) > 0:
         # Filters
         col1, col2, col3 = st.columns(3)
         
         with col1:
             filter_category = st.multiselect(
                 "📂 Filter by Category",
-                st.session_state.data['Category'].unique()
+                data['Category'].unique()
             )
         
         with col2:
             filter_location = st.multiselect(
                 "📍 Filter by Location",
-                st.session_state.data['Location'].unique()
+                data['Location'].unique()
             )
         
         with col3:
@@ -403,7 +463,7 @@ elif page == "📋 View All":
             )
         
         # Apply filters
-        filtered_data = st.session_state.data.copy()
+        filtered_data = data.copy()
         if filter_category:
             filtered_data = filtered_data[filtered_data['Category'].isin(filter_category)]
         if filter_location:
@@ -420,14 +480,13 @@ elif page == "📋 View All":
         st.subheader("✏️ Edit or Delete Items")
         
         item_options = [f"🆔 {row['ID']} - {row['Item Name']}" 
-                       for idx, row in st.session_state.data.iterrows()]
+                       for idx, row in data.iterrows()]
         selected_item = st.selectbox("Select item to manage:", item_options)
         
         if selected_item:
             item_id = selected_item.split(" - ")[0].replace("🆔 ", "")
-            # Find actual index
-            index = st.session_state.data[st.session_state.data['ID'] == item_id].index[0]
-            item = st.session_state.data.iloc[index]
+            # Find item
+            item = data[data['ID'] == item_id].iloc[0]
             
             col1, col2 = st.columns(2)
             
@@ -479,12 +538,20 @@ elif page == "📋 View All":
                 
                 with col1:
                     if st.form_submit_button("💾 Update Item"):
-                        update_item(index, new_name, new_category, new_quantity, new_location, new_drawer, new_notes, new_image)
+                        image_path = None
+                        if new_image is not None:
+                            image_filename = f"{item_id}_{new_name.replace(' ', '_')}.png"
+                            image_path = os.path.join(IMAGES_DIR, image_filename)
+                            with open(image_path, "wb") as f:
+                                f.write(new_image.getbuffer())
+                        
+                        update_item_in_db(item_id, new_name, new_category, new_quantity, new_location, new_drawer, new_notes, image_path)
                         st.success("✅ Item updated successfully!")
+                        st.rerun()
                 
                 with col2:
                     if st.form_submit_button("🗑️ Delete Item"):
-                        delete_item(index)
+                        delete_item_from_db(item_id)
                         st.success("✅ Item deleted successfully!")
                         st.rerun()
                 
@@ -542,7 +609,8 @@ elif page == "📤 Bulk Import":
                         )
                     
                     st.balloons()
-                    st.success(f"✅ Successfully imported {len(df)} items!")
+                    st.success(f"✅ Successfully imported {len(df)} items! All data saved permanently.")
+                    st.rerun()
         except Exception as e:
             st.error(f"❌ Error reading file: {str(e)}")
     else:
@@ -552,9 +620,9 @@ elif page == "📤 Bulk Import":
 elif page == "📥 Export":
     st.markdown("<h2>📥 Export Data</h2>", unsafe_allow_html=True)
     
-    if len(st.session_state.data) > 0:
+    if len(data) > 0:
         # Export to CSV
-        csv_data = st.session_state.data[['ID', 'Item Name', 'Category', 'Quantity', 'Location', 'Drawer/Shelf', 'Date Added', 'Notes']].to_csv(index=False)
+        csv_data = data[['ID', 'Item Name', 'Category', 'Quantity', 'Location', 'Drawer/Shelf', 'Date Added', 'Notes']].to_csv(index=False)
         
         st.download_button(
             label="📥 Download as CSV",
@@ -567,7 +635,7 @@ elif page == "📥 Export":
         st.markdown("---")
         st.subheader("📊 Data Preview")
         st.dataframe(
-            st.session_state.data[['ID', 'Item Name', 'Category', 'Quantity', 'Location', 'Drawer/Shelf', 'Date Added']],
+            data[['ID', 'Item Name', 'Category', 'Quantity', 'Location', 'Drawer/Shelf', 'Date Added']],
             use_container_width=True
         )
         
@@ -576,11 +644,11 @@ elif page == "📥 Export":
         col1, col2, col3 = st.columns(3)
         
         with col1:
-            st.metric("Total Items", len(st.session_state.data))
+            st.metric("Total Items", len(data))
         with col2:
-            st.metric("Total Quantity", int(st.session_state.data['Quantity'].sum()))
+            st.metric("Total Quantity", int(data['Quantity'].sum()))
         with col3:
-            st.metric("Categories", st.session_state.data['Category'].nunique())
+            st.metric("Categories", data['Category'].nunique())
     else:
         st.info("📭 No data to export yet.")
 
@@ -588,7 +656,8 @@ elif page == "📥 Export":
 st.markdown("---")
 st.markdown("""
     <div style='text-align: center; color: gray; padding: 20px;'>
-    <p>🧪 Lab Inventory Pro v2.0 | Made with ❤️ using Streamlit</p>
-    <p>All your data is stored locally and never shared</p>
+    <p>🧪 Lab Inventory Pro v2.1 | Permanent Database Storage ✅</p>
+    <p>All your data is stored in a secure SQLite database and never lost</p>
+    <p>Made with ❤️ using Streamlit | Free & Open Source</p>
     </div>
 """, unsafe_allow_html=True)
